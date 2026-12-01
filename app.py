@@ -15,6 +15,7 @@ import streamlit as st
 
 ROOT = Path(__file__).resolve().parent
 MODEL_PATH = ROOT / "car_price_model.pickle"
+EDA_PATH = ROOT / "eda_data.csv"
 NOTEBOOK_PATH = ROOT / "HW1_Regression_with_inference_base.ipynb"
 EDA_NUMERIC_COLUMNS = [
     "year", "selling_price", "km_driven", "mileage", "engine", "max_power", "seats",
@@ -32,18 +33,13 @@ def load_model():
 
 @st.cache_data
 def load_eda():
-    eda = pd.read_csv(ROOT / "eda_data.csv")
-    required = [*EDA_NUMERIC_COLUMNS, "transmission", "split"]
-    missing = [column for column in required if column not in eda.columns]
-    if missing:
-        raise ValueError(
-            f"В eda_data.csv нужны столбцы {', '.join(missing)}. "
-            "Выгрузи данные train и test из ноутбука в один файл."
-        )
-    return eda
+    return pd.read_csv(EDA_PATH)
 
 
 def load_notebook_pairplots():
+    if not NOTEBOOK_PATH.is_file():
+        return []
+
     cells = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))["cells"]
     headings = ("### **Задание 6 (", "### **Задание 7 (")
     bounds = [
@@ -51,7 +47,7 @@ def load_notebook_pairplots():
         if cell["cell_type"] == "markdown" and "".join(cell["source"]).startswith(headings)
     ]
     if len(bounds) != 2:
-        raise ValueError("В ноутбуке нужны заголовки заданий 6 и 7.")
+        return []
 
     start, end = bounds
     pairplots = []
@@ -61,8 +57,6 @@ def load_notebook_pairplots():
             if png:
                 pairplots.append(base64.b64decode("".join(png)))
 
-    if len(pairplots) != 2:
-        raise ValueError("Сохрани два графика задания 6 в ноутбуке.")
     return pairplots
 
 
@@ -71,9 +65,11 @@ def prepare_features(data, artifact):
     missing_columns = [column for column in required if column not in data.columns]
 
     if missing_columns:
-        raise ValueError(f"В CSV нужны столбцы {', '.join(missing_columns)}")
+        st.error(f"В CSV нужны столбцы {', '.join(missing_columns)}")
+        return None
     if data.empty:
-        raise ValueError("Добавь хотя бы одну строку с признаками автомобиля.")
+        st.error("Добавь хотя бы одну строку с признаками автомобиля.")
+        return None
 
     features = data[required].copy()
 
@@ -92,21 +88,28 @@ def prepare_features(data, artifact):
 
     missing_values = features.columns[features.isna().any()].tolist()
     if missing_values:
-        raise ValueError(
-            f"Заполни корректными значениями столбцы {', '.join(missing_values)}"
-        )
+        st.error(f"Заполни корректными значениями столбцы {', '.join(missing_values)}")
+        return None
 
     return features.astype({"engine": int, "seats": int})
 
 
-try:
-    artifact = load_model()
-    eda = load_eda()
-except FileNotFoundError as error:
-    st.error(f"Добавь файл {Path(error.filename).name} рядом с app.py.")
-    st.stop()
-except ValueError as error:
-    st.error(str(error))
+for path in (MODEL_PATH, EDA_PATH):
+    if not path.is_file():
+        st.error(f"Добавь файл {path.name} рядом с app.py.")
+        st.stop()
+
+artifact = load_model()
+eda = load_eda()
+missing_eda_columns = [
+    column for column in [*EDA_NUMERIC_COLUMNS, "transmission", "split"]
+    if column not in eda.columns
+]
+if missing_eda_columns:
+    st.error(
+        f"В eda_data.csv нужны столбцы {', '.join(missing_eda_columns)}. "
+        "Выгрузи данные train и test из ноутбука в один файл."
+    )
     st.stop()
 
 pipeline = artifact["pipeline"]
@@ -126,13 +129,13 @@ with eda_tab:
     plt.close(fig)
 
     st.subheader("Попарные распределения train и test")
-    try:
-        train_pairplot, test_pairplot = load_notebook_pairplots()
-    except (FileNotFoundError, ValueError):
-        st.warning("Добавь рядом с app.py ноутбук с двумя сохранёнными графиками задания 6.")
-    else:
+    pairplots = load_notebook_pairplots()
+    if len(pairplots) == 2:
+        train_pairplot, test_pairplot = pairplots
         st.image(train_pairplot, width="stretch", output_format="PNG", alt="Попарные распределения train")
         st.image(test_pairplot, width="stretch", output_format="PNG", alt="Попарные распределения test")
+    else:
+        st.warning("Добавь рядом с app.py ноутбук с двумя сохранёнными графиками задания 6.")
 
     st.subheader("Корреляции Пирсона в train")
     correlation = train[EDA_NUMERIC_COLUMNS].corr(method="pearson")
@@ -173,13 +176,10 @@ with predict_tab:
     uploaded_file = st.file_uploader("Загрузи CSV с автомобилями", type="csv")
 
     if uploaded_file is not None:
-        try:
-            data = pd.read_csv(uploaded_file)
-            features = prepare_features(data, artifact)
+        data = pd.read_csv(uploaded_file)
+        features = prepare_features(data, artifact)
+        if features is not None:
             predictions = pipeline.predict(features)
-        except ValueError as error:
-            st.error(str(error))
-        else:
             result = data.assign(predicted_price=predictions.round(2))
             st.dataframe(result, hide_index=True)
             st.download_button(
